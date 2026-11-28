@@ -36,7 +36,7 @@ jobs:
 
       - name: Compiler l'application (macOS)
         if: runner.os == 'macOS'
-        run: uv run --with pyinstaller pyinstaller --noconfirm --windowed --name yt-converter --icon icon.png --add-data "icon.png:." --collect-all imageio_ffmpeg --collect-all flet --collect-all flet_desktop main.py
+        run: uv run --with pyinstaller --with pillow pyinstaller --noconfirm --windowed --name yt-converter --icon icon.png --add-data "icon.png:." --collect-all imageio_ffmpeg --collect-all flet --collect-all flet_desktop main.py
 
       - name: Générer l'installeur Windows (Inno Setup)
         if: runner.os == 'Windows'
