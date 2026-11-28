@@ -1,9 +1,20 @@
 import asyncio
+import json
+import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+import webbrowser
 import flet as ft
 import imageio_ffmpeg
+import ctypes
+
+APP_VERSION = "v1.1.0"
 
 
 def format_duration(seconds: int | None) -> str:
@@ -14,11 +25,54 @@ def format_duration(seconds: int | None) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
+def parse_timecode(raw: str) -> float | None:
+    """Convertit 'SS', 'MM:SS' ou 'HH:MM:SS' en secondes."""
+    text = raw.strip()
+    if not text:
+        return None
+    parts = text.split(":")
+    if len(parts) > 3:
+        raise ValueError(f"Format de timecode invalide : {text}")
+    total = 0.0
+    for part in parts:
+        val = float(part)
+        if val < 0:
+            raise ValueError("Le timecode ne peut pas être négatif.")
+        total = total * 60 + val
+    return total
+
+
+def parse_version_tuple(tag: str) -> tuple[int, ...]:
+    cleaned = tag.strip().lstrip("vV")
+    nums = []
+    for part in cleaned.split("."):
+        digits = "".join(ch for ch in part if ch.isdigit())
+        nums.append(int(digits) if digits else 0)
+    return tuple(nums)
+
+
 def main(page: ft.Page):
+    if getattr(sys, "frozen", False):
+        base_path = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    else:
+        base_path = Path(__file__).resolve().parent
+
+    if platform.system() == "Windows":
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "julesgerent.ytconverter.app"
+        )
+        ico_path = base_path / "icon.ico"
+        if ico_path.exists():
+            page.window.icon = str(ico_path)
+    else:
+        png_path = base_path / "icon.png"
+        if png_path.exists():
+            page.window.icon = str(png_path)
+
     page.title = "yt-converter"
-    page.window.width = 720
-    page.window.height = 640
-    page.window.min_width = 560
+    page.window.width = 1000
+    page.window.height = 720
+    page.window.min_width = 750
     page.window.min_height = 580
     page.theme_mode = ft.ThemeMode.DARK
     page.bgcolor = "#0F1115"
@@ -26,6 +80,37 @@ def main(page: ft.Page):
 
     default_downloads = str(Path.home() / "Downloads")
     ffmpeg_path = imageio_ffmpeg.get_ffmpeg_exe()
+
+    latest_release_url = "https://github.com/julesgerent/yt-converter/releases/latest"
+    release_assets: dict[str, str] = {}
+
+    update_label = ft.Text("", size=13, weight=ft.FontWeight.W_500, expand=True)
+    update_btn = ft.Button(
+        "Mettre à jour",
+        icon=ft.Icons.DOWNLOAD_FOR_OFFLINE,
+        height=34,
+        style=ft.ButtonStyle(
+            shape=ft.RoundedRectangleBorder(radius=8),
+            bgcolor="#2563EB",
+            color="#FFFFFF",
+        ),
+    )
+    update_banner = ft.Container(
+        content=ft.Row(
+            controls=[
+                ft.Icon(ft.Icons.SYSTEM_UPDATE_ALT, color="#60A5FA", size=20),
+                update_label,
+                update_btn,
+            ],
+            spacing=10,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        ),
+        padding=12,
+        border_radius=10,
+        bgcolor="#172554",
+        border=ft.Border.all(1, "#1D4ED8"),
+        visible=False,
+    )
 
     url_input = ft.TextField(
         label="Lien YouTube",
@@ -40,12 +125,13 @@ def main(page: ft.Page):
     format_dropdown = ft.Dropdown(
         label="Format",
         value="mp4",
-        width=160,
+        width=165,
         border_radius=10,
         bgcolor="#181B20",
         border_color="#2A2F3A",
         options=[
             ft.dropdown.Option("mp4", "MP4 (Vidéo)"),
+            ft.dropdown.Option("mov", "MOV (Vidéo)"),
             ft.dropdown.Option("mp3", "MP3 (Audio)"),
             ft.dropdown.Option("wav", "WAV (Audio Lossless)"),
         ],
@@ -54,7 +140,7 @@ def main(page: ft.Page):
     quality_dropdown = ft.Dropdown(
         label="Qualité",
         value="best",
-        width=210,
+        width=230,
         border_radius=10,
         bgcolor="#181B20",
         border_color="#2A2F3A",
@@ -63,6 +149,26 @@ def main(page: ft.Page):
             ft.dropdown.Option("1080", "1080p Full HD"),
             ft.dropdown.Option("720", "720p HD"),
         ],
+    )
+
+    start_time_input = ft.TextField(
+        label="Début*",
+        hint_text="00:30",
+        width=145,
+        border_radius=10,
+        bgcolor="#181B20",
+        border_color="#2A2F3A",
+        focused_border_color="#4F8CFF",
+    )
+
+    end_time_input = ft.TextField(
+        label="Fin*",
+        hint_text="01:45",
+        width=145,
+        border_radius=10,
+        bgcolor="#181B20",
+        border_color="#2A2F3A",
+        focused_border_color="#4F8CFF",
     )
 
     output_dir_input = ft.TextField(
@@ -125,7 +231,7 @@ def main(page: ft.Page):
 
     def on_format_change(e):
         fmt = format_dropdown.value
-        if fmt == "mp4":
+        if fmt in ("mp4", "mov"):
             quality_dropdown.options = [
                 ft.dropdown.Option("best", "Meilleure disponible"),
                 ft.dropdown.Option("1080", "1080p Full HD"),
@@ -163,13 +269,163 @@ def main(page: ft.Page):
         format_dropdown.disabled = state
         if format_dropdown.value != "wav":
             quality_dropdown.disabled = state
+        start_time_input.disabled = state
+        end_time_input.disabled = state
         output_dir_input.disabled = state
         analyze_btn.disabled = state
         download_btn.disabled = state
         folder_btn.disabled = state
+        update_btn.disabled = state
         page.update()
 
-    async def auto_update_ytdlp():
+    async def install_app_update(e):
+        system = platform.system()
+        if system == "Windows":
+            asset_name = "yt-converter-setup.exe"
+        elif system == "Darwin":
+            asset_name = "yt-converter-macos.dmg"
+        else:
+            webbrowser.open(latest_release_url)
+            return
+
+        download_url = release_assets.get(asset_name)
+        if not download_url:
+            webbrowser.open(latest_release_url)
+            return
+
+        set_controls_disabled(True)
+        progress_bar.value = 0
+        status_text.value = f"Téléchargement de {asset_name}..."
+        status_text.color = "#60A5FA"
+        page.update()
+
+        dest_path = Path(tempfile.gettempdir()) / asset_name
+
+        def _download_installer():
+            req = urllib.request.Request(
+                download_url,
+                headers={"User-Agent": "yt-converter-updater"},
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                total = int(resp.headers.get("Content-Length", 0))
+                downloaded = 0
+                with open(dest_path, "wb") as f:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        if total > 0:
+                            ratio = min(downloaded / total, 1.0)
+                            progress_bar.value = ratio
+                            status_text.value = (
+                                f"Téléchargement de la mise à jour : {ratio * 100:.0f}%"
+                            )
+                            page.update()
+
+        try:
+            await asyncio.to_thread(_download_installer)
+            progress_bar.value = None
+            status_text.value = "Installation de la mise à jour et redémarrage..."
+            page.update()
+
+            if system == "Windows":
+                creation_flags = (
+                    subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+                )
+                subprocess.Popen(
+                    [str(dest_path), "/SILENT"],
+                    creationflags=creation_flags,
+                    close_fds=True,
+                )
+                await asyncio.sleep(0.4)
+                os._exit(0)
+
+            elif system == "Darwin":
+                mount_dir = Path(tempfile.gettempdir()) / "yt_converter_dmg"
+                cmd = (
+                    f'sleep 1; '
+                    f'mkdir -p "{mount_dir}"; '
+                    f'hdiutil attach "{dest_path}" -mountpoint "{mount_dir}" -nobrowse -quiet; '
+                    f'rm -rf "/Applications/yt-converter.app"; '
+                    f'cp -R "{mount_dir}/yt-converter.app" "/Applications/"; '
+                    f'hdiutil detach "{mount_dir}" -quiet; '
+                    f'rm -f "{dest_path}"; '
+                    f'xattr -cr "/Applications/yt-converter.app"; '
+                    f'open "/Applications/yt-converter.app"'
+                )
+                subprocess.Popen(
+                    ["/bin/sh", "-c", cmd],
+                    start_new_session=True,
+                    close_fds=True,
+                )
+                await asyncio.sleep(0.4)
+                os._exit(0)
+
+        except Exception as ex:
+            progress_bar.value = 0
+            status_text.value = f"Échec de la mise à jour auto : {ex}"
+            status_text.color = "#FF6B6B"
+            set_controls_disabled(False)
+            webbrowser.open(latest_release_url)
+
+    update_btn.on_click = install_app_update
+
+    async def check_updates():
+        nonlocal latest_release_url, release_assets
+
+        if getattr(sys, "frozen", False):
+            import yt_dlp
+
+            ytdlp_ver = yt_dlp.version.__version__
+            api_url = "https://api.github.com/repos/julesgerent/yt-converter/releases/latest"
+
+            def _fetch_latest_release():
+                req = urllib.request.Request(
+                    api_url,
+                    headers={
+                        "Accept": "application/vnd.github+json",
+                        "User-Agent": "yt-converter-app",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+
+            try:
+                data = await asyncio.to_thread(_fetch_latest_release)
+                remote_tag = data.get("tag_name", "")
+                html_url = data.get("html_url")
+                if html_url:
+                    latest_release_url = html_url
+
+                release_assets = {
+                    asset["name"]: asset["browser_download_url"]
+                    for asset in data.get("assets", [])
+                    if "name" in asset and "browser_download_url" in asset
+                }
+
+                if remote_tag and parse_version_tuple(remote_tag) > parse_version_tuple(
+                    APP_VERSION
+                ):
+                    update_label.value = (
+                        f"Nouvelle version {remote_tag} disponible (actuelle : {APP_VERSION})"
+                    )
+                    update_banner.visible = True
+                    status_text.value = f"Prêt - Mise à jour {remote_tag} disponible"
+                    status_text.color = "#60A5FA"
+                else:
+                    status_text.value = (
+                        f"Prêt - App à jour ({APP_VERSION}) - yt-dlp {ytdlp_ver}"
+                    )
+                    status_text.color = "#4ADE80"
+            except (urllib.error.URLError, Exception):
+                status_text.value = f"Prêt - {APP_VERSION} - yt-dlp {ytdlp_ver}"
+                status_text.color = "#A0A8B8"
+
+            page.update()
+            return
+
         uv_bin = shutil.which("uv")
         if not uv_bin:
             status_text.value = "Prêt (uv introuvable pour la MAJ auto)"
@@ -213,7 +469,7 @@ def main(page: ft.Page):
     async def analyze_video(e):
         url = (url_input.value or "").strip()
         if not url:
-            status_text.value = "Erreur : URL YouTube non valide."
+            status_text.value = "Erreur : URL YouTube invalide."
             status_text.color = "#FF6B6B"
             page.update()
             return
@@ -236,7 +492,7 @@ def main(page: ft.Page):
             video_title.value = info.get("title", "Titre inconnu")
             uploader = info.get("uploader", "Chaîne inconnue")
             duration = format_duration(info.get("duration"))
-            video_meta.value = f"{uploader}  •  Durée : {duration}"
+            video_meta.value = f"{uploader}  -  Durée : {duration}"
 
             thumb = info.get("thumbnail")
             if thumb:
@@ -264,6 +520,25 @@ def main(page: ft.Page):
             page.update()
             return
 
+        try:
+            start_sec = parse_timecode(start_time_input.value or "")
+            end_sec = parse_timecode(end_time_input.value or "")
+        except ValueError as err:
+            status_text.value = f"Erreur de timecode : {err}"
+            status_text.color = "#FF6B6B"
+            page.update()
+            return
+
+        has_clip = start_sec is not None or end_sec is not None
+        if has_clip:
+            clip_start = start_sec if start_sec is not None else 0.0
+            clip_end = end_sec if end_sec is not None else float("inf")
+            if clip_end <= clip_start:
+                status_text.value = "Erreur : le timecode de fin doit être après celui de début."
+                status_text.color = "#FF6B6B"
+                page.update()
+                return
+
         out_dir.mkdir(parents=True, exist_ok=True)
         set_controls_disabled(True)
         progress_bar.value = 0
@@ -282,11 +557,12 @@ def main(page: ft.Page):
                     speed = d.get("_speed_str", "").strip()
                     eta = d.get("_eta_str", "").strip()
                     status_text.value = (
-                        f"Téléchargement : {ratio * 100:.1f}%  ({speed} • ETA {eta})"
+                        f"Téléchargement : {ratio * 100:.1f}%  ({speed} - ETA {eta})"
                     )
                 else:
                     progress_bar.value = None
-                    status_text.value = "Téléchargement en cours..."
+                    status_text.value = "Téléchargement de l'extrait en cours..."
+
                 page.update()
             elif status == "finished":
                 progress_bar.value = None
@@ -295,15 +571,26 @@ def main(page: ft.Page):
 
         def _run_ytdlp():
             import yt_dlp
+            from yt_dlp.utils import download_range_func
+
+            filename_tpl = (
+                "%(title)s [extrait].%(ext)s" if has_clip else "%(title)s.%(ext)s"
+            )
 
             ydl_opts: dict = {
                 "ffmpeg_location": ffmpeg_path,
-                "outtmpl": str(out_dir / "%(title)s.%(ext)s"),
+                "outtmpl": str(out_dir / filename_tpl),
                 "noplaylist": True,
                 "quiet": True,
                 "no_warnings": True,
                 "progress_hooks": [progress_hook],
             }
+
+            if has_clip:
+                ydl_opts["download_ranges"] = download_range_func(
+                    None, [(clip_start, clip_end)]
+                )
+                ydl_opts["force_keyframes_at_cuts"] = True
 
             if fmt == "mp4":
                 if quality == "1080":
@@ -321,6 +608,28 @@ def main(page: ft.Page):
                         "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
                     )
                 ydl_opts["merge_output_format"] = "mp4"
+
+            elif fmt == "mov":
+                if quality == "1080":
+                    ydl_opts["format"] = (
+                        "bestvideo[height<=1080][vcodec^=avc]+bestaudio[ext=m4a]/"
+                        "bestvideo[height<=1080]+bestaudio/best[height<=1080]"
+                    )
+                elif quality == "720":
+                    ydl_opts["format"] = (
+                        "bestvideo[height<=720][vcodec^=avc]+bestaudio[ext=m4a]/"
+                        "bestvideo[height<=720]+bestaudio/best[height<=720]"
+                    )
+                else:
+                    ydl_opts["format"] = (
+                        "bestvideo[vcodec^=avc]+bestaudio[ext=m4a]/bestvideo+bestaudio/best"
+                    )
+                ydl_opts["postprocessors"] = [
+                    {
+                        "key": "FFmpegVideoConvertor",
+                        "preferedformat": "mov",
+                    }
+                ]
 
             elif fmt == "mp3":
                 ydl_opts["format"] = "bestaudio/best"
@@ -348,7 +657,8 @@ def main(page: ft.Page):
         try:
             title = await asyncio.to_thread(_run_ytdlp)
             progress_bar.value = 1.0
-            status_text.value = f"Terminé : « {title}.{fmt} » enregistré."
+            suffix = " [extrait]" if has_clip else ""
+            status_text.value = f"Terminé : « {title}{suffix}.{fmt} » enregistré."
             status_text.color = "#4ADE80"
         except Exception as ex:
             progress_bar.value = 0
@@ -408,20 +718,33 @@ def main(page: ft.Page):
                     spacing=12,
                 ),
                 ft.Row(
+                    controls=[
+                        start_time_input,
+                        end_time_input,
+                        ft.Text(
+                            "* = optionnel, format HH:MM:SS ou MM:SS ou SS",
+                            size=12,
+                            color="#8E96A4",
+                        ),
+                    ],
+                    spacing=12,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                ft.Row(
                     controls=[output_dir_input, folder_btn],
                     spacing=8,
                 ),
                 ft.Container(height=4),
                 ft.Row(controls=[download_btn]),
-                ft.Container(height=6),
+                ft.Container(height=4),
                 progress_bar,
                 status_text,
             ],
-            spacing=14,
+            spacing=12,
         )
     )
 
-    page.run_task(auto_update_ytdlp)
+    page.run_task(check_updates)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,61 @@
+name: Build Executables
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+          - os: macos-latest
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Récupérer le code
+        uses: actions/checkout@v4
+
+      - name: Installer uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Installer les dépendances et PyInstaller
+        run: |
+          uv sync
+          uv pip install pyinstaller flet-desktop pillow
+
+      - name: Compiler l'application (Windows)
+        if: runner.os == 'Windows'
+        run: uv run pyinstaller --noconfirm --onefile --windowed --name yt-converter --icon icon.ico --add-data "icon.ico;." --collect-all imageio_ffmpeg --collect-all flet --collect-all flet_desktop main.py
+
+      - name: Compiler l'application (macOS)
+        if: runner.os == 'macOS'
+        run: uv run pyinstaller --noconfirm --onefile --windowed --name yt-converter --icon icon.png --add-data "icon.png:." --collect-all imageio_ffmpeg --collect-all flet --collect-all flet_desktop main.py
+
+      - name: Générer l'installeur Windows (Inno Setup)
+        if: runner.os == 'Windows'
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss'
+
+      - name: Créer l'installeur DMG sur macOS
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist/dmg
+          cp -R dist/yt-converter.app dist/dmg/
+          ln -s /Applications dist/dmg/Applications
+          hdiutil create -volname "YT Media Converter" -srcfolder dist/dmg -ov -format UDZO dist/yt-converter-macos.dmg
+
+      - name: Publier dans la Release GitHub
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/yt-converter.exe
+            dist/yt-converter-setup.exe
+            dist/yt-converter-macos.dmg
