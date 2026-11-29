@@ -42,13 +42,12 @@ jobs:
         if: runner.os == 'Windows'
         run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss'
 
-      - name: Créer l'installeur DMG sur macOS
+      - name: Créer l'installeur PKG sur macOS
         if: runner.os == 'macOS'
         run: |
-          mkdir -p dist/dmg
-          cp -R dist/yt-converter.app dist/dmg/
-          ln -s /Applications dist/dmg/Applications
-          hdiutil create -volname "yt-converter" -srcfolder dist/dmg -ov -format UDZO dist/yt-converter-macos.dmg
+          pkgbuild --component dist/yt-converter.app \
+            --install-location /Applications \
+            dist/yt-converter-macos.pkg
 
       - name: Publier dans la Release GitHub
         if: startsWith(github.ref, 'refs/tags/')
@@ -57,4 +56,4 @@ jobs:
           files: |
             dist/yt-converter.exe
             dist/yt-converter-setup.exe
-            dist/yt-converter-macos.dmg
+            dist/yt-converter-macos.pkg
